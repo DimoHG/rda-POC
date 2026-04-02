@@ -3,20 +3,17 @@
 from collections import defaultdict
 from typing import Iterator
 
-from .crc16 import key_slot
-from .parser import MonitorRecord
+from ..crc16 import key_slot
+from ..parsers.monitor import MonitorRecord
 
 
 def analyze_hotkeys(
     records: Iterator[MonitorRecord], top_n: int = 20
 ) -> dict:
-    """Analyze records and return hot keys + hot namespaces."""
-
-    # Per-key accumulators
     key_ops = defaultdict(int)
     key_reads = defaultdict(int)
     key_writes = defaultdict(int)
-    key_types = {}  # last-seen type wins
+    key_types = {}
 
     for rec in records:
         key_ops[rec.key] += 1
@@ -27,7 +24,6 @@ def analyze_hotkeys(
         if rec.key_type != "unknown" or rec.key not in key_types:
             key_types[rec.key] = rec.key_type
 
-    # Build hot_keys list
     sorted_keys = sorted(key_ops.keys(), key=lambda k: key_ops[k], reverse=True)[:top_n]
 
     hot_keys = []
@@ -35,7 +31,6 @@ def analyze_hotkeys(
         reads = key_reads.get(k, 0)
         writes = key_writes.get(k, 0)
         rw_ratio = round(reads / writes, 2) if writes > 0 else float("inf")
-
         ns = k.split(":")[0] if ":" in k else ""
         hot_keys.append({
             "key": k,
@@ -48,7 +43,6 @@ def analyze_hotkeys(
             "slot": key_slot(k),
         })
 
-    # Build hot_namespaces
     ns_ops = defaultdict(int)
     for k, ops in key_ops.items():
         ns = k.split(":")[0] if ":" in k else k
