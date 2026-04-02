@@ -1,49 +1,38 @@
 """Parse redis-cli MONITOR output into structured records."""
 
 import re
-from dataclasses import dataclass
-from typing import Iterator, Optional
+from dataclasses import dataclass, field
+from typing import Iterator, List, Optional
 
-# MONITOR line format:
-# 1617723432.565432 [0 127.0.0.1:54321] "HGETALL" "session:abc123"
-# OR with unix socket:
-# 1617723432.565432 [0 lua] "EVALSHA" ...
 _MONITOR_RE = re.compile(
     r'^(\d+\.\d+)\s+\[(\d+)\s+([^\]]+)\]\s+"(\w+)"(.*)'
 )
 _ARG_RE = re.compile(r'"([^"]*)"')
 
-# Command → inferred key type
 COMMAND_TYPE_MAP = {
-    # string
     "GET": "string", "SET": "string", "INCR": "string", "DECR": "string",
     "APPEND": "string", "STRLEN": "string", "GETSET": "string",
     "MGET": "string", "MSET": "string", "SETNX": "string",
     "INCRBY": "string", "DECRBY": "string", "INCRBYFLOAT": "string",
     "GETRANGE": "string", "SETRANGE": "string", "SETEX": "string",
     "PSETEX": "string", "GETDEL": "string",
-    # hash
     "HGET": "hash", "HSET": "hash", "HGETALL": "hash", "HDEL": "hash",
     "HMSET": "hash", "HMGET": "hash", "HINCRBY": "hash",
     "HINCRBYFLOAT": "hash", "HEXISTS": "hash", "HKEYS": "hash",
     "HVALS": "hash", "HLEN": "hash", "HSETNX": "hash", "HSCAN": "hash",
-    # list
     "LPUSH": "list", "RPUSH": "list", "LPOP": "list", "RPOP": "list",
     "LRANGE": "list", "LLEN": "list", "LINDEX": "list", "LSET": "list",
     "LREM": "list", "LTRIM": "list", "LPOS": "list",
     "RPOPLPUSH": "list", "LMOVE": "list",
-    # set
     "SADD": "set", "SREM": "set", "SMEMBERS": "set",
     "SISMEMBER": "set", "SCARD": "set", "SPOP": "set",
     "SRANDMEMBER": "set", "SUNION": "set", "SINTER": "set",
     "SDIFF": "set", "SSCAN": "set", "SMISMEMBER": "set",
-    # zset
     "ZADD": "zset", "ZREM": "zset", "ZRANGE": "zset",
     "ZRANGEBYSCORE": "zset", "ZSCORE": "zset", "ZCARD": "zset",
     "ZRANK": "zset", "ZREVRANK": "zset", "ZREVRANGE": "zset",
     "ZRANGEBYLEX": "zset", "ZLEXCOUNT": "zset", "ZINCRBY": "zset",
     "ZCOUNT": "zset", "ZSCAN": "zset", "ZPOPMIN": "zset", "ZPOPMAX": "zset",
-    # stream
     "XADD": "stream", "XREAD": "stream", "XRANGE": "stream",
     "XLEN": "stream", "XINFO": "stream", "XDEL": "stream",
     "XTRIM": "stream", "XREVRANGE": "stream", "XACK": "stream",
@@ -51,7 +40,6 @@ COMMAND_TYPE_MAP = {
     "XPENDING": "stream",
 }
 
-# Commands classified as writes (everything else with a key is a read)
 WRITE_COMMANDS = {
     "SET", "SETNX", "SETEX", "PSETEX", "MSET", "APPEND", "INCR", "DECR",
     "INCRBY", "DECRBY", "INCRBYFLOAT", "SETRANGE", "GETSET", "GETDEL",
@@ -65,17 +53,23 @@ WRITE_COMMANDS = {
     "PERSIST", "RENAME", "RENAMENX", "MOVE", "COPY",
 }
 
-# Commands that don't operate on keys (skip these)
-NO_KEY_COMMANDS = {
+ADMIN_COMMANDS = {
     "MONITOR", "PING", "INFO", "DBSIZE", "FLUSHDB", "FLUSHALL",
     "SELECT", "AUTH", "QUIT", "CONFIG", "SLOWLOG", "DEBUG",
-    "CLIENT", "CLUSTER", "COMMAND", "WAIT", "MULTI", "EXEC",
-    "DISCARD", "WATCH", "UNWATCH", "SUBSCRIBE", "UNSUBSCRIBE",
-    "PSUBSCRIBE", "PUNSUBSCRIBE", "PUBLISH", "PUBSUB",
+    "CLIENT", "CLUSTER", "COMMAND", "WAIT",
     "SCRIPT", "EVALSHA", "EVAL", "SCAN", "RANDOMKEY", "OBJECT",
     "TIME", "BGSAVE", "BGREWRITEAOF", "SAVE", "LASTSAVE",
     "SWAPDB", "RESET", "HELLO",
 }
+
+PUBSUB_COMMANDS = {
+    "SUBSCRIBE", "UNSUBSCRIBE", "PSUBSCRIBE", "PUNSUBSCRIBE",
+    "PUBLISH", "PUBSUB",
+}
+
+CONTROL_COMMANDS = {"MULTI", "EXEC", "DISCARD", "WATCH", "UNWATCH"}
+
+NO_KEY_COMMANDS = ADMIN_COMMANDS | PUBSUB_COMMANDS | CONTROL_COMMANDS
 
 
 @dataclass
@@ -84,17 +78,16 @@ class MonitorRecord:
     db: int
     client: str
     command: str
-    key: str
-    key_type: str
-    is_write: bool
+    args: List[str] = field(default_factory=list)
+    key: str = ""
+    key_type: str = "unknown"
+    is_write: bool = False
 
 
-def parse_line(line: str) -> Optional[MonitorRecord]:
-    """Parse a single MONITOR output line. Returns None if unparseable or no key."""
+def _parse(line: str, skip_keyless: bool) -> Optional[MonitorRecord]:
     line = line.strip()
     if not line:
         return None
-
     m = _MONITOR_RE.match(line)
     if not m:
         return None
@@ -104,33 +97,55 @@ def parse_line(line: str) -> Optional[MonitorRecord]:
     client = m.group(3)
     command = m.group(4).upper()
     rest = m.group(5)
+    args = _ARG_RE.findall(rest)
 
     if command in NO_KEY_COMMANDS:
-        return None
+        if skip_keyless:
+            return None
+        return MonitorRecord(
+            timestamp=timestamp, db=db, client=client,
+            command=command, args=args,
+        )
 
-    args = _ARG_RE.findall(rest)
     if not args:
-        return None
-
-    key = args[0]
-    key_type = COMMAND_TYPE_MAP.get(command, "unknown")
-    is_write = command in WRITE_COMMANDS
+        if skip_keyless:
+            return None
+        return MonitorRecord(
+            timestamp=timestamp, db=db, client=client,
+            command=command, args=args,
+        )
 
     return MonitorRecord(
-        timestamp=timestamp,
-        db=db,
-        client=client,
-        command=command,
-        key=key,
-        key_type=key_type,
-        is_write=is_write,
+        timestamp=timestamp, db=db, client=client, command=command,
+        args=args, key=args[0],
+        key_type=COMMAND_TYPE_MAP.get(command, "unknown"),
+        is_write=command in WRITE_COMMANDS,
     )
 
 
+def parse_line(line: str) -> Optional[MonitorRecord]:
+    """Parse a single MONITOR line. Returns None for keyless/unparseable."""
+    return _parse(line, skip_keyless=True)
+
+
+def parse_line_raw(line: str) -> Optional[MonitorRecord]:
+    """Parse any MONITOR line, including keyless commands."""
+    return _parse(line, skip_keyless=False)
+
+
 def parse_file(path: str) -> Iterator[MonitorRecord]:
-    """Parse a MONITOR log file, yielding records."""
-    with open(path, "r") as f:
+    """Parse a MONITOR log, yielding keyed records only."""
+    with open(path) as f:
         for line in f:
             record = parse_line(line)
+            if record is not None:
+                yield record
+
+
+def parse_file_all(path: str) -> Iterator[MonitorRecord]:
+    """Parse a MONITOR log, yielding all records including keyless commands."""
+    with open(path) as f:
+        for line in f:
+            record = parse_line_raw(line)
             if record is not None:
                 yield record
