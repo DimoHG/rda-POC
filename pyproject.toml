@@ -1,0 +1,13 @@
+[build-system]
+requires = ["setuptools"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "rda"
+version = "0.1.0"
+description = "Redis Data Analyzer — hot key analysis from MONITOR output"
+requires-python = ">=3.7"
+dependencies = ["click>=8.0"]
+
+[project.scripts]
+rda = "rda.cli:main"
